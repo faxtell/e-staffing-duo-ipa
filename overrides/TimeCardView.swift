@@ -276,7 +276,7 @@ final class WorkplaceReminderStore: NSObject, ObservableObject, CLLocationManage
         ]
         center.getNotificationCategories { existing in
             let merged = existing.filter { !Self.ids.contains($0.identifier) }
-            self.center.setNotificationCategories(Set(merged + actions))
+            self.center.setNotificationCategories(Set(merged).union(actions))
         }
     }
 
