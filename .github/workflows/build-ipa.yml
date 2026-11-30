@@ -41,6 +41,7 @@ jobs:
           if test -d overrides/tests; then
             cp overrides/tests/*.cjs source/tests/
           fi
+          python3 overrides/install_workplace_notifications.py
           python3 overrides/apply_version.py
           echo "APP_VERSION=$(cat overrides/VERSION)" >> "$GITHUB_ENV"
       - name: Select Xcode 27.1
@@ -138,9 +139,23 @@ jobs:
       - name: Test clean navigation hierarchy and unique actions (v3.15)
         shell: bash
         run: cd source && node tests/navigation-dedup-v315.test.cjs
+      - name: Verify opt-in workplace location reminders (v3.16)
+        shell: bash
+        run: cd source && node tests/workplace-reminders-v316.test.cjs
       - name: Build unsigned IPA
         shell: bash
         run: cd source && bash scripts/build-unsigned-ipa.sh
+      - name: Verify location purpose in generated IPA
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import zipfile, plistlib
+          with zipfile.ZipFile("source/BuildOutput/EStaffingTimeCard-Duo-iOS27.1-unsigned.ipa") as archive:
+              files = [n for n in archive.namelist() if n.startswith("Payload/") and n.count("/") == 2 and n.endswith("/Info.plist")]
+              assert len(files) == 1
+              info = plistlib.loads(archive.read(files[0]))
+              assert info.get("NSLocationWhenInUseUsageDescription"), "Location permission purpose absent"
+          PY
       - name: Upload IPA artifact
         uses: actions/upload-artifact@v4
         with:

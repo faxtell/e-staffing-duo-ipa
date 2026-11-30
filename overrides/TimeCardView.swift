@@ -3,6 +3,7 @@ import UIKit
 import WebKit
 import LocalAuthentication
 import UserNotifications
+import CoreLocation
 
 /// Single WKWebView remains the ONLY surface that can open or submit official
 /// attendance pages. Read-only summaries are supplied from the official page.
@@ -226,6 +227,249 @@ struct NativeCalendarSidebar: View {
     private var month: Int { Int(model.calendarMonth.suffix(2)) ?? 1 }
 }
 
+
+// iOS owns the geofence and delivers local notifications even when the
+// WebView is not running. Coordinates stay on-device. No background clock-in.
+final class WorkplaceReminderStore: NSObject, ObservableObject, CLLocationManagerDelegate, UNUserNotificationCenterDelegate {
+    static let shared = WorkplaceReminderStore()
+    static let arrivalID = "etc-duo.workplace.arrival"
+    static let departureID = "etc-duo.workplace.departure"
+    static let ids = [arrivalID, departureID]
+    private let manager = CLLocationManager()
+    private let center = UNUserNotificationCenter.current()
+    private let defaults = UserDefaults.standard
+    private let prefix = "etc-duo.workplace."
+    @Published var coordinate: CLLocationCoordinate2D?
+    @Published var radius = 200
+    @Published var arrival = true
+    @Published var departure = true
+    @Published private(set) var status = "未設定"
+    @Published private(set) var locating = false
+    @Published private(set) var saving = false
+    @Published var intent: WorkplaceReminderIntent?
+    private var wantsLocation = false
+
+    override private init() {
+        super.init()
+        manager.delegate = self
+        manager.desiredAccuracy = kCLLocationAccuracyBest
+        if let latitude = defaults.object(forKey: prefix + "latitude") as? Double,
+           let longitude = defaults.object(forKey: prefix + "longitude") as? Double {
+            let saved = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
+            if CLLocationCoordinate2DIsValid(saved) { coordinate = saved }
+        }
+        if let value = defaults.object(forKey: prefix + "radius") as? Int,
+           [100,200,300,500].contains(value) { radius = value }
+        arrival = defaults.object(forKey: prefix + "arrivalEnabled") as? Bool ?? true
+        departure = defaults.object(forKey: prefix + "departureEnabled") as? Bool ?? true
+    }
+
+    func installNotificationDelegate() {
+        center.delegate = self
+        let actions = [
+            UNNotificationCategory(identifier: Self.arrivalID, actions: [
+                UNNotificationAction(identifier: Self.arrivalID, title: "出勤入力へ", options: [.foreground])
+            ], intentIdentifiers: [], options: []),
+            UNNotificationCategory(identifier: Self.departureID, actions: [
+                UNNotificationAction(identifier: Self.departureID, title: "退勤入力へ", options: [.foreground])
+            ], intentIdentifiers: [], options: [])
+        ]
+        center.getNotificationCategories { existing in
+            let merged = existing.filter { !Self.ids.contains($0.identifier) }
+            self.center.setNotificationCategories(Set(merged).union(actions))
+        }
+    }
+
+    func refreshStatus() {
+        center.getPendingNotificationRequests { requests in
+            let count = requests.filter { Self.ids.contains($0.identifier) }.count
+            self.center.getNotificationSettings { settings in
+                DispatchQueue.main.async {
+                    guard !self.saving, !self.locating else { return }
+                    if count == 0 { self.status = "通知は未設定・停止中" }
+                    else if settings.authorizationStatus == .denied {
+                        self.status = "iPhoneの設定で通知を許可してください"
+                    } else if !self.authorizedLocation {
+                        self.status = "iPhoneの設定で位置情報を許可してください"
+                    } else {
+                        self.status = "登録済み（\(count)種類の通知）"
+                    }
+                }
+            }
+        }
+    }
+
+    private var authorizedLocation: Bool {
+        manager.authorizationStatus == .authorizedWhenInUse ||
+        manager.authorizationStatus == .authorizedAlways
+    }
+
+    func registerCurrentLocation() {
+        guard !locating, !saving else { return }
+        wantsLocation = true
+        locating = true
+        status = "現在地を確認しています…"
+        switch manager.authorizationStatus {
+        case .notDetermined: manager.requestWhenInUseAuthorization()
+        case .authorizedWhenInUse, .authorizedAlways: requestCurrentFix()
+        default: finishLocation("位置情報をiPhoneの設定から許可してください")
+        }
+    }
+    private func requestCurrentFix() {
+        guard wantsLocation, authorizedLocation else { return }
+        wantsLocation = false
+        manager.requestLocation()
+    }
+    private func finishLocation(_ message: String) {
+        wantsLocation = false
+        locating = false
+        status = message
+    }
+    func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
+        if wantsLocation {
+            if authorizedLocation { requestCurrentFix() }
+            else if manager.authorizationStatus != .notDetermined {
+                finishLocation("位置情報の許可が必要です")
+            }
+        }
+    }
+    func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
+        guard locating, let fix = locations.last,
+              abs(fix.timestamp.timeIntervalSinceNow) < 60,
+              fix.horizontalAccuracy >= 0, fix.horizontalAccuracy <= Double(radius),
+              CLLocationCoordinate2DIsValid(fix.coordinate) else {
+            if locating { finishLocation("現在地の精度が不足しています。屋外などで再試行してください。") }
+            return
+        }
+        coordinate = fix.coordinate
+        finishLocation("現在地を取得しました。通知設定を保存してください。")
+    }
+    func locationManager(_ manager: CLLocationManager, didFailWithError error: Error) {
+        if locating { finishLocation("現在地を取得できませんでした。もう一度お試しください。") }
+    }
+
+    func save() {
+        guard !saving, !locating, let coordinate, CLLocationCoordinate2DIsValid(coordinate),
+              [100,200,300,500].contains(radius), arrival || departure else { return }
+        guard authorizedLocation else {
+            status = "位置情報を許可してから保存してください"
+            return
+        }
+        saving = true
+        status = "通知を設定しています…"
+        let radius = self.radius
+        let arrival = self.arrival
+        let departure = self.departure
+        center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+            DispatchQueue.main.async {
+                guard granted else {
+                    self.saving = false
+                    self.status = "iPhoneの設定で通知を許可してください"
+                    return
+                }
+                self.center.removePendingNotificationRequests(withIdentifiers: Self.ids)
+                self.center.removeDeliveredNotifications(withIdentifiers: Self.ids)
+                var requests: [UNNotificationRequest] = []
+                for entering in [true, false] where entering ? arrival : departure {
+                    let id = entering ? Self.arrivalID : Self.departureID
+                    let region = CLCircularRegion(center: coordinate, radius: Double(radius), identifier: id)
+                    region.notifyOnEntry = entering
+                    region.notifyOnExit = !entering
+                    let content = UNMutableNotificationContent()
+                    content.title = entering ? "勤務先に到着しました" : "勤務先を離れました"
+                    content.body = entering ? "出勤時刻を入力しましょう。通知から日々勤怠へ進めます。" :
+                        "退勤時刻を入力しましょう。実際の勤務終了時刻を確認してください。"
+                    content.sound = .default
+                    content.categoryIdentifier = id
+                    let trigger = UNLocationNotificationTrigger(region: region, repeats: true)
+                    requests.append(UNNotificationRequest(identifier: id, content: content, trigger: trigger))
+                }
+                self.installRequests(requests, index: 0) { success in
+                    self.saving = false
+                    if success {
+                        self.defaults.set(coordinate.latitude, forKey: self.prefix + "latitude")
+                        self.defaults.set(coordinate.longitude, forKey: self.prefix + "longitude")
+                        self.defaults.set(radius, forKey: self.prefix + "radius")
+                        self.defaults.set(arrival, forKey: self.prefix + "arrivalEnabled")
+                        self.defaults.set(departure, forKey: self.prefix + "departureEnabled")
+                        self.status = "登録済み（\(requests.count)種類の通知）"
+                    } else {
+                        self.center.removePendingNotificationRequests(withIdentifiers: Self.ids)
+                        self.status = "通知を登録できませんでした。再度保存してください。"
+                    }
+                }
+            }
+        }
+    }
+
+    private func installRequests(_ requests: [UNNotificationRequest], index: Int, done: @escaping (Bool) -> Void) {
+        guard index < requests.count else { done(true); return }
+        center.add(requests[index]) { error in
+            DispatchQueue.main.async {
+                if error != nil { done(false) }
+                else { self.installRequests(requests, index: index + 1, done: done) }
+            }
+        }
+    }
+    func stop() {
+        guard !saving, !locating else { return }
+        center.removePendingNotificationRequests(withIdentifiers: Self.ids)
+        center.removeDeliveredNotifications(withIdentifiers: Self.ids)
+        intent = nil
+        status = "位置情報通知を停止しました"
+    }
+    func forget() {
+        guard !saving, !locating else { return }
+        stop()
+        coordinate = nil
+        for key in ["latitude", "longitude", "radius", "arrivalEnabled", "departureEnabled"] {
+            defaults.removeObject(forKey: prefix + key)
+        }
+        radius = 200
+        arrival = true
+        departure = true
+        status = "勤務先を削除しました"
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list, .sound])
+    }
+    func userNotificationCenter(_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
+                                withCompletionHandler completionHandler: @escaping () -> Void) {
+        let id = response.notification.request.identifier
+        guard Self.ids.contains(id),
+              response.actionIdentifier == UNNotificationDefaultActionIdentifier || response.actionIdentifier == id else {
+            completionHandler(); return
+        }
+        let delivered = response.notification.date
+        DispatchQueue.main.async {
+            // A stale notification must not navigate to a different day's form.
+            if Calendar.current.isDateInToday(delivered) {
+                self.intent = WorkplaceReminderIntent(arrival: id == Self.arrivalID, delivered: delivered)
+            }
+            completionHandler()
+        }
+    }
+}
+
+struct WorkplaceReminderIntent: Identifiable {
+    let id = UUID()
+    let arrival: Bool
+    let delivered: Date
+    var title: String { arrival ? "出勤時刻の入力" : "退勤時刻の入力" }
+    var instruction: String { arrival ? "日付を確認し、開始の「今」または実際の出勤時刻を入力してください。" :
+        "日付を確認し、終了の「今」または実際の退勤時刻を入力してください。" }
+}
+
+// Installed through UIApplicationDelegateAdaptor at app launch, including
+// cold launches from notification actions.
+final class WorkplaceNotificationAppDelegate: NSObject, UIApplicationDelegate {
+    func application(_ application: UIApplication, didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]? = nil) -> Bool {
+        WorkplaceReminderStore.shared.installNotificationDelegate()
+        return true
+    }
+}
+
 final class NativeNavigationModel: ObservableObject {
     @Published var page = "login"
     @Published var summary: [String: Any] = [:]
@@ -274,6 +518,7 @@ final class NativeNavigationModel: ObservableObject {
     var cancelDashboard: (() -> Void)?
     @Published var websiteTheme = UserDefaults.standard.string(forKey: "etc-duo-native.theme") ?? "system"
     @Published var nativeReminderMessage = ""
+    @Published var workplaceInputHint: String?
     @Published var sidebarEnabled = true
     @Published var wideDisplay = false
     @Published var calendarMonth = ""
@@ -583,6 +828,49 @@ final class NativeNavigationModel: ObservableObject {
 /// Duo inner layouts, but the calendar has NO navigation and is read-only.
 struct TimeCardView: View {
     @StateObject private var navigation = NativeNavigationModel()
+    @ObservedObject private var workplace = WorkplaceReminderStore.shared
+    @Environment(\.scenePhase) private var scenePhase
+
+    private var workplaceRouteKey: String {
+        [workplace.intent?.id.uuidString ?? "", String(describing: scenePhase), navigation.page,
+         String(navigation.isVisible), String(navigation.dashboardLoading), String(navigation.navigationInProgress),
+         String(navigation.recoveryActive), String(navigation.sheetOpen), navigation.nativeSaveState,
+         String(navigation.nativeSubmissionInFlight), String(onboardingPresented),
+         navigation.openingCalendarDay ?? "", String(navigation.nativeDailyReady)].joined(separator: "|")
+    }
+
+    private func openWorkplaceAttendance() {
+        guard let intent = workplace.intent else { return }
+        guard Calendar.current.isDateInToday(intent.delivered) else {
+            workplace.intent = nil
+            return
+        }
+        guard scenePhase == .active, !onboardingPresented,
+              navigation.isVisible, !navigation.dashboardLoading, !navigation.recoveryActive,
+              !navigation.navigationInProgress, !navigation.sheetOpen,
+              !navigation.nativeSubmissionInFlight, navigation.openingCalendarDay == nil,
+              ["home", "close", "daily"].contains(navigation.page),
+              navigation.page != "daily" || navigation.nativeDailyReady else { return }
+        // Do not leave an edited form automatically. The user can finish the
+        // existing work, and then open today through the ordinary navigation.
+        if navigation.page == "daily" && ["pending", "sending", "local", "verify", "error"].contains(navigation.nativeSaveState) {
+            navigation.workplaceInputHint = intent.instruction + " 編集中の記録を先に確認してください。"
+            workplace.intent = nil
+            return
+        }
+        navigation.nativeSettingsOpen = false
+        navigation.nativeAnalysisOpen = false
+        navigation.showOfficial = false
+        navigation.workplaceInputHint = intent.instruction
+        workplace.intent = nil
+        let c = Calendar.current.dateComponents([.year,.month,.day], from: Date())
+        let today = String(format: "%04d-%02d-%02d", c.year ?? 0, c.month ?? 0, c.day ?? 0)
+        if navigation.calendarRows[today] != nil {
+            navigation.openCalendarDate(today)
+        } else if navigation.page != "daily" {
+            navigation.navigate("daily")
+        }
+    }
     @AppStorage("etc-duo-onboarding.completed") private var onboardingCompleted = false
     @State private var onboardingPresented = false
 
@@ -719,6 +1007,7 @@ struct TimeCardView: View {
             }
         }
         .onAppear { initializeOnboarding() }
+        .task(id: workplaceRouteKey) { openWorkplaceAttendance() }
         .onChange(of: navigation.showOnboarding) { _, show in
             if show {
                 navigation.showOnboarding = false
@@ -1437,6 +1726,7 @@ struct OfficialTimeCardWebView: UIViewRepresentable {
                     self.navigation.nativeDailyReady = false
                     self.navigation.nativeSaveState = "idle"
                     self.navigation.nativeTemplateMessage = ""
+                    self.navigation.workplaceInputHint = nil
                     self.navigation.resetCalendar()
                     self.dashboardRefreshInFlight = false
                     self.dashboardFirst = nil
