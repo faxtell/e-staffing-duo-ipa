@@ -26,11 +26,8 @@ pbx = root / "EStaffingTimeCard.xcodeproj" / "project.pbxproj"
 text = pbx.read_text()
 # Cover generated Info.plist and explicit plist builds.
 if "INFOPLIST_KEY_" + key not in text:
-    pattern = r"(?m)^([ \t]*)(?=INFOPLIST_KEY_NSFaceIDUsageDescription\s*=)"
-    text, count = re.subn(pattern, lambda m: m[1] + 'INFOPLIST_KEY_' + key + ' = "' + purpose + '";\n' + m[1], text)
-    if not count:
-        pattern = r"(?m)^([ \t]*)(?=PRODUCT_BUNDLE_IDENTIFIER\s*=)"
-        text, count = re.subn(pattern, lambda m: m[1] + 'INFOPLIST_KEY_' + key + ' = "' + purpose + '";\n' + m[1], text)
-    assert count, "Missing target build settings"
+    # The project file may place several build settings on the same line.
+    text, count = re.subn(r"(\bbuildSettings\s*=\s*\{)", lambda m: m[0] + '\n\t\t\t\tINFOPLIST_KEY_' + key + ' = "' + purpose + '";\n', text)
+    assert count, "Missing buildSettings dictionaries"
     pbx.write_text(text)
 print("Workplace notification app delegate and location permission installed")
