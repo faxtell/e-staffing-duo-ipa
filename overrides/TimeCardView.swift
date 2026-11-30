@@ -252,7 +252,7 @@ final class WorkplaceReminderStore: NSObject, ObservableObject, CLLocationManage
     override private init() {
         super.init()
         manager.delegate = self
-        manager.desiredAccuracy = kCLLocationAccuracyHundredMeters
+        manager.desiredAccuracy = kCLLocationAccuracyBest
         if let latitude = defaults.object(forKey: prefix + "latitude") as? Double,
            let longitude = defaults.object(forKey: prefix + "longitude") as? Double {
             let saved = CLLocationCoordinate2D(latitude: latitude, longitude: longitude)
@@ -445,7 +445,7 @@ final class WorkplaceReminderStore: NSObject, ObservableObject, CLLocationManage
         DispatchQueue.main.async {
             // A stale notification must not navigate to a different day's form.
             if Calendar.current.isDateInToday(delivered) {
-                self.intent = WorkplaceReminderIntent(arrival: id == Self.arrivalID)
+                self.intent = WorkplaceReminderIntent(arrival: id == Self.arrivalID, delivered: delivered)
             }
             completionHandler()
         }
@@ -455,6 +455,7 @@ final class WorkplaceReminderStore: NSObject, ObservableObject, CLLocationManage
 struct WorkplaceReminderIntent: Identifiable {
     let id = UUID()
     let arrival: Bool
+    let delivered: Date
     var title: String { arrival ? "出勤時刻の入力" : "退勤時刻の入力" }
     var instruction: String { arrival ? "日付を確認し、開始の「今」または実際の出勤時刻を入力してください。" :
         "日付を確認し、終了の「今」または実際の退勤時刻を入力してください。" }
@@ -839,11 +840,17 @@ struct TimeCardView: View {
     }
 
     private func openWorkplaceAttendance() {
-        guard let intent = workplace.intent, scenePhase == .active, !onboardingPresented,
+        guard let intent = workplace.intent else { return }
+        guard Calendar.current.isDateInToday(intent.delivered) else {
+            workplace.intent = nil
+            return
+        }
+        guard scenePhase == .active, !onboardingPresented,
               navigation.isVisible, !navigation.dashboardLoading, !navigation.recoveryActive,
               !navigation.navigationInProgress, !navigation.sheetOpen,
               !navigation.nativeSubmissionInFlight, navigation.openingCalendarDay == nil,
-              ["home", "close", "daily"].contains(navigation.page) else { return }
+              ["home", "close", "daily"].contains(navigation.page),
+              navigation.page != "daily" || navigation.nativeDailyReady else { return }
         // Do not leave an edited form automatically. The user can finish the
         // existing work, and then open today through the ordinary navigation.
         if navigation.page == "daily" && ["pending", "sending", "local", "verify", "error"].contains(navigation.nativeSaveState) {
@@ -1719,6 +1726,7 @@ struct OfficialTimeCardWebView: UIViewRepresentable {
                     self.navigation.nativeDailyReady = false
                     self.navigation.nativeSaveState = "idle"
                     self.navigation.nativeTemplateMessage = ""
+                    self.navigation.workplaceInputHint = nil
                     self.navigation.resetCalendar()
                     self.dashboardRefreshInFlight = false
                     self.dashboardFirst = nil
