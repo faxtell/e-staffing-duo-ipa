@@ -726,9 +726,29 @@ struct NativeDailyScreen: View {
     // iOS 27.1 reports an active reserved division when Duo is partly folded.
     // Divide the *actual* available view rectangle; do not infer a fold from
     // orientation, window size or device identifiers.
+    private var workplaceHint: some View {
+        Group {
+            if let hint = model.workplaceInputHint {
+                HStack(alignment: .top, spacing: 8) {
+                    Label(hint, systemImage: "location.circle")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    Button { model.workplaceInputHint = nil } label: {
+                        Image(systemName: "xmark.circle.fill")
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("位置情報通知の案内を閉じる")
+                }
+                .padding(10)
+                .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityIdentifier("workplace-attendance-hint")
+            }
+        }
+    }
     private var dailyHeading: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text("日々勤怠").font(.largeTitle.bold())
+            workplaceHint
             if !model.nativeDayTitle.isEmpty {
                 Text(model.nativeDayTitle)
                     .font(.subheadline).foregroundStyle(.secondary)
@@ -1066,6 +1086,7 @@ struct NativeDailyScreen: View {
                     Label("退勤予定", systemImage: "clock.badge.checkmark")
                         .font(.caption2).foregroundStyle(.secondary)
                 }
+                workplaceHint
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(expectedEndTime ?? "—")
                         .font(.system(size: 40, weight: .bold, design: .rounded))
@@ -2072,6 +2093,53 @@ struct NativeFirstRunGuide: View {
     }
 }
 
+
+// One location-notification section; ordinary scheduled reminders remain separate.
+private struct WorkplaceReminderSettings: View {
+    @ObservedObject private var store = WorkplaceReminderStore.shared
+    @State private var confirmForget = false
+    var body: some View {
+        Section {
+            LabeledContent("勤務先", value: store.coordinate == nil ? "未登録" : "登録地点あり")
+            Button {
+                store.registerCurrentLocation()
+            } label: {
+                Label(store.coordinate == nil ? "現在地を勤務先に登録" : "現在地で勤務先を変更",
+                      systemImage: "location.circle")
+            }
+            .disabled(store.locating || store.saving)
+            .accessibilityIdentifier("workplace-register-current-location")
+            Picker("通知範囲", selection: $store.radius) {
+                ForEach([100,200,300,500], id: \.self) { value in Text("半径\(value)m").tag(value) }
+            }
+            Toggle("到着時に出勤通知", isOn: $store.arrival)
+            Toggle("出発時に退勤通知", isOn: $store.departure)
+            Button {
+                store.save()
+            } label: {
+                Label("位置情報通知を保存", systemImage: "bell.badge")
+            }
+            .disabled(store.coordinate == nil || store.locating || store.saving || (!store.arrival && !store.departure))
+            .accessibilityIdentifier("workplace-save-reminders")
+            Button("位置情報通知を停止") { store.stop() }
+                .disabled(store.locating || store.saving)
+            if store.coordinate != nil {
+                Button("勤務先を削除", role: .destructive) { confirmForget = true }
+                    .disabled(store.locating || store.saving)
+            }
+            Label(store.status, systemImage: "info.circle")
+                .font(.caption).foregroundStyle(.secondary)
+                .accessibilityIdentifier("workplace-reminder-status")
+        } header: { Text("勤務先の位置情報通知") }
+          footer: { Text("勤務先にいるときに現在地を登録してください。到着・出発の検知はiOSに任せるため、常時位置情報を記録しません。変更は保存ボタンで反映されます。通知は境界を通過するたびに届く場合があり、休日や外出も含みます。勤怠を自動入力・申請することはありません。") }
+          .onAppear { store.refreshStatus() }
+          .confirmationDialog("登録した勤務先と位置情報通知を削除しますか？", isPresented: $confirmForget, titleVisibility: .visible) {
+              Button("削除", role: .destructive) { store.forget() }
+              Button("キャンセル", role: .cancel) {}
+          }
+    }
+}
+
 struct NativePreferencesScreen: View {
     @ObservedObject var model: NativeNavigationModel
     @AppStorage("etc-duo-v296-salary.enabled") private var showSalary = false
@@ -2197,6 +2265,7 @@ struct NativePreferencesScreen: View {
                 }
             } header: { Text("通知") }
               footer: { Text("通知は確認のためのリマインダーです。勤務記録や申請状態を自動確認しません。") }
+            WorkplaceReminderSettings()
             Section("iPhone Duo") {
                 Toggle("日々勤怠にカレンダーを並べる", isOn: $model.sidebarEnabled)
                 Text("画面を開いたときはカレンダー・勤務入力・詳細を並べ、卓上時は上にサマリー、下に操作をまとめます。")
