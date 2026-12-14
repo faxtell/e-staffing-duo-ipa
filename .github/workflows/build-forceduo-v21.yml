@@ -1,0 +1,59 @@
+name: Build ForceDuoApp v2.1 unsigned IPA
+on:
+  push:
+    branches:
+      - force-duo-v21-20261214
+    paths:
+      - .github/workflows/build-forceduo-v21.yml
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - name: Fetch pinned ForceDuoApp v2.1
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch 2.1 https://github.com/34306/ForceDuoApp.git src
+          test "$(git -C src rev-parse HEAD)" = "231b0fbe676024f58ccc0a7d4544781cc2e2b012"
+
+      - name: Build unsigned application
+        shell: bash
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          xcodebuild \
+            -project src/ForceDuoApp/ForceDuo.xcodeproj \
+            -scheme ForceDuo \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$PWD/derived" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build > build.log 2>&1 || { tail -n 200 build.log; exit 1; }
+          tail -n 15 build.log
+
+      - name: Package IPA for Feather
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="derived/Build/Products/Release-iphoneos/ForceDuo.app"
+          test -f "$APP/ForceDuo"
+          mkdir -p dist/Payload
+          ditto "$APP" dist/Payload/ForceDuo.app
+          (cd dist && zip -q -r ForceDuo-v2.1-unsigned.ipa Payload)
+          ls -lh dist/ForceDuo-v2.1-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: ForceDuo-v2.1-unsigned-IPA
+          path: dist/ForceDuo-v2.1-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
