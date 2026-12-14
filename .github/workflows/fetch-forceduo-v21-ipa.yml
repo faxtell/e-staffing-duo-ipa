@@ -1,0 +1,30 @@
+name: Retrieve verified ForceDuoApp 2.1 IPA
+on:
+  push:
+    branches:
+      - force-duo-v21-20261214
+    paths:
+      - .github/workflows/fetch-forceduo-v21-ipa.yml
+
+permissions:
+  contents: read
+
+jobs:
+  retrieve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Download upstream release and verify hash
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          curl -fL --retry 3 -o dist/ForceDuo-2.1-official-unsigned.ipa https://github.com/34306/ForceDuoApp/releases/download/2.1/ForceDuo-2.1-unsigned.ipa
+          printf '11d8cfb16e0d31b62dd092ac964807b9c4ee5651273b5ebd055b8e582ac2f24c  dist/ForceDuo-2.1-official-unsigned.ipa\n' | sha256sum -c -
+          unzip -t dist/ForceDuo-2.1-official-unsigned.ipa >/dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ForceDuo-2.1-official-unsigned
+          path: dist/ForceDuo-2.1-official-unsigned.ipa
+          retention-days: 7
+          if-no-files-found: error
